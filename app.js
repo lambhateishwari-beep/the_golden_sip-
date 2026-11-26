@@ -177,20 +177,16 @@ function renderInsta(){
   <button class="btn" id="dlqr" style="justify-content:center">${ic("down")} Download QR image</button></div></main>`;
   renderCartBadge();
 }
-const OWNER_PW = "6622e7a92227fde47464de4e5b74efd47166f4797305c1af250e3d14ff73a6cb", OWNER_IDS = ["957f550879928f79868075e1ad0e8fa183b81b61926c0ecb613a44aedad63333", "81d08a0536906dcabaff94c919096752e44522c00fe7b1e0dbd4a99e35a260b2"];
-let unlocked = false;
-try { unlocked = sessionStorage.getItem("gs-owner") === "1"; } catch(_){}
-async function slow(t){
-  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(t), "PBKDF2", false, ["deriveBits"]);
-  const b = await crypto.subtle.deriveBits({name:"PBKDF2", salt:new TextEncoder().encode("gs-owner-v1"), iterations:150000, hash:"SHA-256"}, k, 256);
-  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2,"0")).join("");
+let ownerToken = "";
+try { ownerToken = sessionStorage.getItem("gs-owner-token") || ""; } catch(_){}
+let unlocked = !!ownerToken;
+async function api(path, body, token){
+  const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json", ...(token ? {Authorization:"Bearer " + token} : {})}, body:JSON.stringify(body)});
+  let j = {}; try { j = await r.json(); } catch(_){}
+  if (!r.ok) { const e = new Error(j.error || (r.status === 404 ? "The api folder is missing on your site. Upload the api folder and redeploy." : "Server error (" + r.status + ")")); e.status = r.status; throw e; }
+  return j;
 }
-async function credsOk(id, pw){
-  id = id.trim().toLowerCase();
-  const norm = id.includes("@") ? id : id.replace(/\D/g, "").slice(-10);
-  const [i, p] = await Promise.all([slow("id:" + norm), slow("pw:" + pw)]);
-  return OWNER_IDS.includes(i) && p === OWNER_PW;
-}
+function lockOwner(){ unlocked = false; ownerToken = ""; try { sessionStorage.removeItem("gs-owner-token"); } catch(_){} }
 function renderLogin(){
   $("#app").innerHTML = header("owner") + `<main class="wrap" style="max-width:560px;padding-block:36px 100px">
   <a class="back" href="#">${ic("back")} Back to public menu</a>
@@ -199,18 +195,40 @@ function renderLogin(){
   <p style="color:var(--muted);font-size:18px;margin:0 0 26px">Sign in to add dishes, create categories and update live prices.</p>
   <form id="loginForm" autocomplete="on"><label class="l" for="lid" style="margin-top:0">Owner email or phone</label><input class="fld" id="lid" required autocomplete="username" placeholder="Email address or phone number">
   <label class="l" for="lpw">Password</label><input class="fld" id="lpw" type="password" required autocomplete="current-password">
-  <div class="hint" id="lerr" role="alert" style="color:var(--nonveg)" hidden>That email, phone or password is not right. Check it and try again.</div>
+  <div class="hint" id="lerr" role="alert" style="color:var(--nonveg)" hidden></div>
   <button class="btn gold" type="submit" style="width:100%;justify-content:center;margin-top:24px;padding:16px">Open owner dashboard</button></form></main>`;
   renderCartBadge();
 }
-
 /* Owner */
-const DRAFT_KEY = "gs-menu-draft";
 function menuJson(){ return { cats: state.cats, items: state.items, upi: state.upi, phone: state.phone, updated: new Date().toISOString() }; }
+let saveChain = Promise.resolve();
+function setBanner(){
+  const b = $("#health"); if (!b) return;
+  const bad = ui.saveErr || ui.healthErr;
+  b.style.cssText = "margin-top:18px;padding:14px 18px;border-radius:12px;font-size:15px;border:1px solid " + (bad ? "var(--nonveg)" : "var(--veg)") + ";color:" + (bad ? "var(--nonveg)" : "var(--veg)");
+  b.textContent = bad || ui.healthOk || "Checking live saving...";
+}
+async function checkHealth(){
+  try {
+    const r = await fetch("/api/health", {cache:"no-store"});
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.db){ ui.healthErr = ""; ui.healthOk = "Live saving is connected. Changes you make here show for all guests."; }
+    else ui.healthErr = j.error || (r.status === 404 ? "Live saving is NOT working: the api folder is missing on your site. Upload the api folder and redeploy." : "Live saving is NOT working: database not connected. Follow SETUP.md step 1 and redeploy.");
+  } catch (_) { ui.healthErr = "Live saving is NOT working: cannot reach the server."; }
+  setBanner();
+}
 function persist(msg){
-  try { localStorage.setItem(DRAFT_KEY, JSON.stringify(menuJson())); } catch(_){}
-  toast((msg || "Saved") + ". Download menu.json to publish");
   if (route() === "home") { renderMenuLists(); renderBar(); }
+  const payload = menuJson();
+  saveChain = saveChain.then(async () => {
+    try {
+      await api("/api/menu", payload, ownerToken);
+      ui.saveErr = ""; setBanner(); toast((msg || "Saved") + ". Live for all guests");
+    } catch (e) {
+      if (e.status === 401){ lockOwner(); toast("Session expired. Please sign in again"); renderOwner(); }
+      else { ui.saveErr = "NOT SAVED: " + e.message; setBanner(); toast(ui.saveErr); }
+    }
+  });
 }
 function renderOwner(){
   if (!unlocked){ renderLogin(); return; }
@@ -219,7 +237,8 @@ function renderOwner(){
   const f = o.form;
   $("#app").innerHTML = header("owner") + `<main class="wrap own" style="max-width:820px">
   <div class="mono">Owner dashboard</div><h1>Run the menu, <em style="color:var(--gold-hi)">live.</em></h1>
-  <div class="panel"><header><h2>Live menu items</h2><p>Price and availability changes appear on the public menu immediately.</p>
+  <div id="health" role="status">Checking live saving...</div>
+  <div class="panel"><header><h2>Live menu items</h2><p>Price, availability, new dishes and removals appear on the public menu immediately.</p>
     <div class="tools"><button class="btn" id="addCat">${ic("plus")} Category</button><button class="btn gold" id="addDish">${ic("plus")} Add dish</button><button class="btn" id="lockOut">${ic("x")} Sign out</button></div></header>
     ${f === "cat" ? `<form class="form" id="catForm"><label class="l" for="cn" style="margin:0">New category name</label><input class="fld" id="cn" required maxlength="40" placeholder="e.g. Breakfast"><div class="tools"><button class="btn gold" type="submit">Add category</button><button class="btn" type="button" id="cancelForm">Cancel</button></div></form>` : ""}
     ${f === "dish" ? `<form class="form" id="dishForm"><div class="grid"><div><label class="l" for="dn" style="margin:0 0 6px">Dish name</label><input class="fld" id="dn" required maxlength="60"></div><div><label class="l" for="dp" style="margin:0 0 6px">Price (₹)</label><input class="fld" id="dp" type="number" min="0" required inputmode="numeric"></div></div>
@@ -230,15 +249,17 @@ function renderOwner(){
       <select id="oc" aria-label="Category filter"><option value="all">All categories</option>${state.cats.map(c=>`<option ${o.cat===c?"selected":""}>${esc(c)}</option>`).join("")}</select></div>
     <div id="orows">${rows.length ? rows.slice(0,60).map(ownRow).join("") : `<div class="empty" style="border:0">No dishes found.</div>`}${rows.length>60?`<div class="empty" style="border:0">Showing the first 60 of ${rows.length}. Search or pick a category to narrow it down.</div>`:""}</div>
   </div>
-  <div class="panel"><header><h2>Publish changes</h2><p>Edits are saved on this device first. To show them to every guest, download menu.json, replace the file in your GitHub repository and let your host redeploy.</p>
-    <div class="tools"><button class="btn gold" id="dlMenu">${ic("down")} Download menu.json</button><button class="btn" id="discardDraft">Discard unsaved edits</button></div></header></div>
+  <div class="panel"><header><h2>Categories</h2><p>Remove a category you no longer use. Tap the bin twice to confirm. Deleting a category also deletes the dishes inside it.</p>
+    <div class="tools" id="catlist">${state.cats.map(c => { const n = state.items.filter(i => i.cat === c).length; return `<span class="chip" style="display:inline-flex;align-items:center;gap:8px">${esc(c)} · ${n}<button class="trash" data-delcat="${esc(c)}" aria-label="Delete category ${esc(c)}" style="padding:2px">${ic("trash")}</button></span>`; }).join("") || "<span style='color:var(--muted)'>No categories yet</span>"}</div></header></div>
+  <div class="panel"><header><h2>Saving</h2><p>Every change is saved live and guests see it straight away. You can also keep a backup copy of the menu.</p>
+    <div class="tools"><button class="btn" id="dlMenu">${ic("down")} Download backup</button></div></header></div>
   <div class="panel"><header><h2>Contact phone</h2><p>Shown on the website, used for the Call button and as the WhatsApp number that receives orders.</p>
     <div class="pricebox"><label><span>${ic("phone")}</span><input id="phone" type="tel" placeholder="+91 7559492970" value="${esc(state.phone)}" aria-label="Contact phone number" autocomplete="off"></label><button class="sq" id="savePhone" aria-label="Save phone number">${ic("save")}</button></div></header></div>
   <div class="panel"><header><h2>Online payment</h2><p>Add your UPI ID so guests who choose Online see a payment QR with the exact amount.</p>
     <div class="pricebox"><label><span>@</span><input id="upi" placeholder="yourname@upi" value="${esc(state.upi)}" aria-label="UPI ID"></label><button class="sq" id="saveUpi" aria-label="Save UPI ID">${ic("save")}</button></div></header></div>
   </main>`;
   $("#oq").value = o.q;
-  renderCartBadge();
+  renderCartBadge(); setBanner(); checkHealth();
 }
 function ownRow(it){
   return `<div class="row" data-id="${it.id}"><h3><span class="dot ${it.veg?"":"nv"}"></span>${esc(it.name)}</h3><div class="ct">${esc(it.cat)}${it.p10?" · 7″ price shown, 10″ "+rs(it.p10):""}</div>
@@ -324,16 +345,24 @@ document.addEventListener("click", async e => {
   if (t.closest("#cpqr")){ try { await navigator.clipboard.writeText(menuUrl()); toast("Menu link copied"); } catch(_){ toast(menuUrl()); } return; }
   /* owner */
   if (route() === "owner"){
-    if (t.closest("#lockOut")){ unlocked = false; try { sessionStorage.removeItem("gs-owner"); } catch(_){} renderOwner(); return; }
+    if (t.closest("#lockOut")){ lockOwner(); renderOwner(); return; }
     if (t.closest("#addCat")){ ui.own.form = "cat"; renderOwner(); $("#cn")?.focus(); return; }
     if (t.closest("#addDish")){ ui.own.form = "dish"; renderOwner(); $("#dn")?.focus(); return; }
     if (t.closest("#cancelForm")){ ui.own.form = null; renderOwner(); return; }
     if (t.closest("#dlMenu")){
       const blob = new Blob([JSON.stringify(menuJson(), null, 2)], {type:"application/json"});
       const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "menu.json"; document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 2000); toast("menu.json downloaded. Upload it to GitHub to publish"); return;
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000); toast("Backup downloaded"); return;
     }
-    if (t.closest("#discardDraft")){ try { localStorage.removeItem(DRAFT_KEY); } catch(_){} location.reload(); return; }
+    const dc = t.closest("[data-delcat]");
+    if (dc){
+      const name = dc.dataset.delcat;
+      if (dc.dataset.arm !== "1"){ dc.dataset.arm = "1"; dc.innerHTML = `${ic("trash")} <span style="font-size:13px">Tap again</span>`; setTimeout(() => { dc.dataset.arm = ""; if (dc.isConnected) dc.innerHTML = ic("trash"); }, 3000); return; }
+      state.items = state.items.filter(x => x.cat !== name); state.cats = state.cats.filter(c => c !== name);
+      for (const k of Object.keys(cart)) if (!byId(cart[k].id)) delete cart[k];
+      if (ui.own.cat === name) ui.own.cat = "all"; if (ui.cat === name) ui.cat = "All";
+      persist(`${name} category deleted`); renderOwner(); return;
+    }
     if (t.closest("#savePhone")){
       const v = $("#phone").value.trim(), d = v.replace(/\D/g, "");
       if (d.length < 10 || d.length > 13 || !/^[+\d\s()-]+$/.test(v)){ toast("Enter a valid phone number, like +91 7559492970"); return; }
@@ -384,10 +413,12 @@ function syncReady(){
 document.addEventListener("submit", async e => {
   e.preventDefault();
   if (e.target.id === "loginForm"){
-    let ok = false;
-    try { ok = await credsOk($("#lid").value, $("#lpw").value); } catch(_){}
-    if (ok){ unlocked = true; try { sessionStorage.setItem("gs-owner","1"); } catch(_){} renderOwner(); }
-    else { $("#lerr").hidden = false; $("#lpw").value = ""; $("#lpw").focus(); }
+    const btn = e.target.querySelector("button[type=submit]"); btn.disabled = true;
+    try {
+      const j = await api("/api/auth", {action:"login", id:$("#lid").value, password:$("#lpw").value});
+      ownerToken = j.token; unlocked = true; try { sessionStorage.setItem("gs-owner-token", ownerToken); } catch(_){}
+      renderOwner();
+    } catch (err) { btn.disabled = false; const le = $("#lerr"); le.textContent = err.message; le.hidden = false; $("#lpw").value = ""; $("#lpw").focus(); }
     return;
   }
   if (e.target.id === "catForm"){
@@ -430,7 +461,9 @@ function applyMenu(d){
   if (typeof d.phone === "string" && d.phone.trim()) state.phone = d.phone;
 }
 (async () => {
-  try { const r = await fetch("menu.json", {cache:"no-cache"}); applyMenu(await r.json()); } catch(_){}
-  if (unlocked) { try { applyMenu(JSON.parse(localStorage.getItem(DRAFT_KEY) || "null")); } catch(_){} }
+  let loaded = false;
+  try { const r = await fetch("/api/menu", {cache:"no-store"}); const d = await r.json(); if (r.ok && d && Array.isArray(d.items) && d.items.length){ applyMenu(d); loaded = true; } } catch(_){}
+  if (!loaded) { try { const r = await fetch("menu.json", {cache:"no-cache"}); applyMenu(await r.json()); } catch(_){} }
+  try { localStorage.removeItem("gs-menu-draft"); } catch(_){}
   lastRoute = route(); render();
 })();
